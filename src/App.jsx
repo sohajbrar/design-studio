@@ -1,6 +1,8 @@
 import { useState, useCallback, useRef, useEffect, useMemo } from 'react'
 import { FFmpeg } from '@ffmpeg/ffmpeg'
 import { fetchFile } from '@ffmpeg/util'
+import ffmpegCoreURL from '@ffmpeg/core?url'
+import ffmpegWasmURL from '@ffmpeg/core/wasm?url'
 import './App.css'
 import './components/ControlsPanel.css'
 import UploadPanel from './components/UploadPanel'
@@ -1380,15 +1382,23 @@ function App() {
         setConvertProgress(Math.round(Math.min(progress, 1) * 100))
       })
       ffmpeg.on('log', ({ message }) => console.debug('[ffmpeg]', message))
-      await ffmpeg.load({
-        coreURL: 'https://unpkg.com/@ffmpeg/core@0.12.6/dist/esm/ffmpeg-core.js',
-        wasmURL: 'https://unpkg.com/@ffmpeg/core@0.12.6/dist/esm/ffmpeg-core.wasm',
-      })
+      try {
+        await ffmpeg.load({ coreURL: ffmpegCoreURL, wasmURL: ffmpegWasmURL })
+      } catch (err) {
+        ffmpeg.terminate()
+        throw err
+      } finally {
+        ffmpegLoadingRef.current = null
+      }
       ffmpegRef.current = ffmpeg
-      ffmpegLoadingRef.current = null
       return ffmpeg
     })()
     return ffmpegLoadingRef.current
+  }, [])
+
+  const resetFFmpeg = useCallback(() => {
+    if (ffmpegRef.current) ffmpegRef.current.terminate()
+    ffmpegRef.current = null
   }, [])
 
   useEffect(() => {
@@ -1408,51 +1418,61 @@ function App() {
   }, [getFFmpeg])
 
   const convertWebmTo = useCallback(async (webmBlob, targetFormat) => {
-    setConvertingFormat(targetFormat.toUpperCase())
-    setConvertProgress(0)
-    try {
+    const transcode = async () => {
       const ffmpeg = await getFFmpeg()
-
-      const webmData = await fetchFile(webmBlob)
-      await ffmpeg.writeFile('input.webm', webmData)
-
       const outputFile = `output.${targetFormat}`
       await ffmpeg.deleteFile(outputFile).catch(() => {})
-      let exitCode
-      if (targetFormat === 'mov') {
-        exitCode = await ffmpeg.exec([
-          '-i', 'input.webm', '-c:v', 'libx264', '-preset', 'ultrafast',
-          '-crf', '22', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '192k',
-          '-movflags', '+faststart', '-f', 'mov', outputFile,
-        ])
-      } else {
-        exitCode = await ffmpeg.exec([
-          '-i', 'input.webm', '-c:v', 'libx264', '-preset', 'ultrafast',
-          '-crf', '22', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '192k',
-          '-movflags', '+faststart', outputFile,
-        ])
-      }
+      // writeFile transfers (detaches) the buffer, so read the blob fresh on every attempt.
+      await ffmpeg.writeFile('input.webm', await fetchFile(webmBlob))
+      const exitCode = await ffmpeg.exec([
+        '-i', 'input.webm', '-c:v', 'libx264', '-preset', 'ultrafast',
+        '-crf', '22', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '192k',
+        '-movflags', '+faststart',
+        ...(targetFormat === 'mov' ? ['-f', 'mov'] : []),
+        outputFile,
+      ])
       const outData = await ffmpeg.readFile(outputFile)
       await ffmpeg.deleteFile('input.webm').catch(() => {})
       await ffmpeg.deleteFile(outputFile).catch(() => {})
       // ffmpeg.wasm can report a non-zero exit code for a valid file, so the output size is the real check.
       console.info(`[export] ${targetFormat} output`, { exitCode, inputBytes: webmBlob.size, outputBytes: outData?.byteLength })
       if (!outData || outData.byteLength < 10 * 1024) throw new Error('FFmpeg produced an empty file')
+      return outData
+    }
+
+    const label = targetFormat.toUpperCase()
+    setConvertingFormat(label)
+    setConvertProgress(0)
+    try {
+      let outData
+      try {
+        outData = await transcode()
+      } catch (err) {
+        // A crashed wasm instance (e.g. out of memory) stays broken, so retry on a fresh one.
+        console.warn(`[export] ${label} conversion failed, retrying with a fresh FFmpeg instance:`, err)
+        resetFFmpeg()
+        setConvertProgress(0)
+        outData = await transcode()
+      }
 
       const mimeType = targetFormat === 'mov' ? 'video/quicktime' : 'video/mp4'
       const outBlob = new Blob([outData], { type: mimeType })
-
       downloadBlob(outBlob, `mockup-demo-${Date.now()}.${targetFormat}`)
       saveToCloud(outBlob, targetFormat)
     } catch (err) {
-      console.error(`${targetFormat.toUpperCase()} conversion failed, falling back to WebM:`, err)
-      downloadBlob(webmBlob, `mockup-demo-${Date.now()}.webm`)
-      saveToCloud(webmBlob, 'webm')
+      console.error(`[export] ${label} conversion failed:`, err)
+      resetFFmpeg()
+      trackError('export_convert_failed', err, { format: targetFormat, inputBytes: webmBlob.size })
+      const message = err?.message || String(err)
+      if (confirm(`${label} conversion failed: ${message}\n\nDownload the video as WebM instead?`)) {
+        downloadBlob(webmBlob, `mockup-demo-${Date.now()}.webm`)
+        saveToCloud(webmBlob, 'webm')
+      }
     } finally {
       setConvertingFormat(null)
       setConvertProgress(0)
     }
-  }, [getFFmpeg])
+  }, [getFFmpeg, resetFFmpeg])
 
   const exportMetaRef = useRef({ email: '', context: '' })
 
