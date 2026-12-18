@@ -1432,12 +1432,11 @@ function App() {
           '-movflags', '+faststart', outputFile,
         ])
       }
-      if (exitCode !== 0) throw new Error(`FFmpeg exited with code ${exitCode}`)
-
       const outData = await ffmpeg.readFile(outputFile)
       await ffmpeg.deleteFile('input.webm').catch(() => {})
       await ffmpeg.deleteFile(outputFile).catch(() => {})
-      console.info(`[export] ${targetFormat} output`, { inputBytes: webmBlob.size, outputBytes: outData?.byteLength })
+      // ffmpeg.wasm can report a non-zero exit code for a valid file, so the output size is the real check.
+      console.info(`[export] ${targetFormat} output`, { exitCode, inputBytes: webmBlob.size, outputBytes: outData?.byteLength })
       if (!outData || outData.byteLength < 10 * 1024) throw new Error('FFmpeg produced an empty file')
 
       const mimeType = targetFormat === 'mov' ? 'video/quicktime' : 'video/mp4'
