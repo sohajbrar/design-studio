@@ -17,6 +17,19 @@ import { MUSIC_LIBRARY, generateTrack } from './utils/musicLibrary'
 import { track, trackError, trackTimed } from './utils/analytics'
 import { uploadVideoToBlob } from './utils/blobUpload'
 
+// Revoking the object URL synchronously after click() races the browser's
+// async download start and yields a 0 KB file.
+function downloadBlob(blob, filename) {
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = filename
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 60000)
+}
+
 const ANIMATION_PRESETS = [
   { id: 'showcase', name: 'Showcase', singleDevice: true },
   { id: 'orbit', name: 'Orbit', singleDevice: true },
@@ -1366,6 +1379,7 @@ function App() {
       ffmpeg.on('progress', ({ progress }) => {
         setConvertProgress(Math.round(Math.min(progress, 1) * 100))
       })
+      ffmpeg.on('log', ({ message }) => console.debug('[ffmpeg]', message))
       await ffmpeg.load({
         coreURL: 'https://unpkg.com/@ffmpeg/core@0.12.6/dist/esm/ffmpeg-core.js',
         wasmURL: 'https://unpkg.com/@ffmpeg/core@0.12.6/dist/esm/ffmpeg-core.wasm',
@@ -1403,39 +1417,37 @@ function App() {
       await ffmpeg.writeFile('input.webm', webmData)
 
       const outputFile = `output.${targetFormat}`
+      await ffmpeg.deleteFile(outputFile).catch(() => {})
+      let exitCode
       if (targetFormat === 'mov') {
-        await ffmpeg.exec([
+        exitCode = await ffmpeg.exec([
           '-i', 'input.webm', '-c:v', 'libx264', '-preset', 'ultrafast',
           '-crf', '22', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '192k',
           '-movflags', '+faststart', '-f', 'mov', outputFile,
         ])
       } else {
-        await ffmpeg.exec([
+        exitCode = await ffmpeg.exec([
           '-i', 'input.webm', '-c:v', 'libx264', '-preset', 'ultrafast',
           '-crf', '22', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '192k',
           '-movflags', '+faststart', outputFile,
         ])
       }
+      if (exitCode !== 0) throw new Error(`FFmpeg exited with code ${exitCode}`)
 
       const outData = await ffmpeg.readFile(outputFile)
-      const mimeType = targetFormat === 'mov' ? 'video/quicktime' : 'video/mp4'
-      const outBlob = new Blob([outData.buffer], { type: mimeType })
+      await ffmpeg.deleteFile('input.webm').catch(() => {})
+      await ffmpeg.deleteFile(outputFile).catch(() => {})
+      console.info(`[export] ${targetFormat} output`, { inputBytes: webmBlob.size, outputBytes: outData?.byteLength })
+      if (!outData || outData.byteLength < 10 * 1024) throw new Error('FFmpeg produced an empty file')
 
-      const url = URL.createObjectURL(outBlob)
-      const a = document.createElement('a')
-      a.href = url
-      a.download = `mockup-demo-${Date.now()}.${targetFormat}`
-      a.click()
-      URL.revokeObjectURL(url)
+      const mimeType = targetFormat === 'mov' ? 'video/quicktime' : 'video/mp4'
+      const outBlob = new Blob([outData], { type: mimeType })
+
+      downloadBlob(outBlob, `mockup-demo-${Date.now()}.${targetFormat}`)
       saveToCloud(outBlob, targetFormat)
     } catch (err) {
       console.error(`${targetFormat.toUpperCase()} conversion failed, falling back to WebM:`, err)
-      const url = URL.createObjectURL(webmBlob)
-      const a = document.createElement('a')
-      a.href = url
-      a.download = `mockup-demo-${Date.now()}.webm`
-      a.click()
-      URL.revokeObjectURL(url)
+      downloadBlob(webmBlob, `mockup-demo-${Date.now()}.webm`)
       saveToCloud(webmBlob, 'webm')
     } finally {
       setConvertingFormat(null)
@@ -1610,12 +1622,7 @@ function App() {
               muxer.finalize()
               const mimeType = chosenFormat === 'mov' ? 'video/quicktime' : 'video/mp4'
               const blob = new Blob([target.buffer], { type: mimeType })
-              const url = URL.createObjectURL(blob)
-              const a = document.createElement('a')
-              a.href = url
-              a.download = `mockup-demo-${Date.now()}.${chosenFormat}`
-              a.click()
-              setTimeout(() => URL.revokeObjectURL(url), 5000)
+              downloadBlob(blob, `mockup-demo-${Date.now()}.${chosenFormat}`)
             } catch (err) {
               console.error('WebCodecs finalize failed:', err)
             } finally {
@@ -1690,7 +1697,15 @@ function App() {
       if (e.data && e.data.size > 0) chunks.push(e.data)
     }
 
+    const diag = { contextLost: false, wentHidden: false, canvasW: 0, canvasH: 0 }
+    const onContextLost = () => { diag.contextLost = true; console.error('[export] WebGL context lost during recording') }
+    const onVisibility = () => { if (document.hidden) diag.wentHidden = true }
+    canvas.addEventListener('webglcontextlost', onContextLost)
+    document.addEventListener('visibilitychange', onVisibility)
+
     mediaRecorder.onstop = async () => {
+      canvas.removeEventListener('webglcontextlost', onContextLost)
+      document.removeEventListener('visibilitychange', onVisibility)
       setRecordingDpr(null)
       setIsRecording(false)
       setIsPlaying(false)
@@ -1698,18 +1713,28 @@ function App() {
       if (ae) ae.pause()
 
       const webmBlob = new Blob(chunks, { type: 'video/webm' })
-      if (webmBlob.size < 100) {
-        console.warn('Recording produced empty blob — no video data captured')
+      console.info('[export] recording finished', {
+        ...diag,
+        chunks: chunks.length,
+        bytes: webmBlob.size,
+        mimeType: mediaRecorder.mimeType,
+        videoTrackState: videoStream.getVideoTracks()[0]?.readyState,
+        canvasConnected: canvas.isConnected,
+      })
+      // A few KB is just container headers with no encoded frames.
+      if (webmBlob.size < 10 * 1024) {
+        trackError('export_empty_recording', new Error('Empty recording'), { ...diag, bytes: webmBlob.size })
+        const reason = diag.contextLost
+          ? 'the 3D preview crashed (WebGL context lost). Try a lower export quality.'
+          : diag.wentHidden
+            ? 'the tab was in the background. Keep this tab visible while exporting.'
+            : 'no frames were captured from the preview.'
+        alert(`Export failed: ${reason}`)
         return
       }
 
       if (chosenFormat === 'webm') {
-        const url = URL.createObjectURL(webmBlob)
-        const a = document.createElement('a')
-        a.href = url
-        a.download = `mockup-demo-${Date.now()}.webm`
-        a.click()
-        setTimeout(() => URL.revokeObjectURL(url), 5000)
+        downloadBlob(webmBlob, `mockup-demo-${Date.now()}.webm`)
         saveToCloud(webmBlob, 'webm')
       } else {
         await convertWebmTo(webmBlob, chosenFormat)
@@ -1725,6 +1750,8 @@ function App() {
     }
 
     recorderRef.current = mediaRecorder
+    diag.canvasW = canvas.width
+    diag.canvasH = canvas.height
     mediaRecorder.start(1000)
 
     setCurrentTime(0)
